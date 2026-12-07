@@ -1,0 +1,245 @@
+diff --git a/src/main/drivers/max7456.c b/src/main/drivers/max7456.c
+index e0d0d5d..d98c5c4 100644
+--- a/src/main/drivers/max7456.c
++++ b/src/main/drivers/max7456.c
+@@ -197,7 +197,9 @@ extDevice_t *dev = &max7456Device;
+ 
+ static bool max7456DeviceDetected = false;
+ static uint16_t max7456SpiClockDiv;
++#ifndef USE_NBD7456
+ static volatile bool max7456ActiveDma = false;
++#endif
+ 
+ uint16_t maxScreenSize = VIDEO_BUFFER_CHARS_PAL;
+ 
+@@ -214,7 +216,9 @@ static uint8_t shadowBuffer[VIDEO_BUFFER_CHARS_PAL];
+ #define MAX_ENCODE_US           20
+ #define MAX_ENCODE_US_POLLED    10
+ 
++#ifndef USE_NBD7456
+ static DMA_DATA uint8_t spiBuf[MAX_BYTES2SEND];
++#endif
+ 
+ static uint8_t  videoSignalCfg;
+ static uint8_t  videoSignalReg  = OSD_ENABLE; // OSD_ENABLE required to trigger first ReInit
+@@ -244,6 +248,21 @@ static uint8_t *getActiveLayerBuffer(void)
+     return getLayerBuffer(activeLayer);
+ }
+ 
++#ifdef USE_NBD7456
++// Ported from newbeedrone/nbd-betaflight 4.4: each byte is its own SPI transaction.
++#define NBD_MAX_CHARS2UPDATE 100
++
++static uint8_t max7456Send(uint8_t add, uint8_t data)
++{
++    spiReadWrite(dev, add);
++    delayMicroseconds(1);
++    return spiReadWrite(dev, data);
++}
++#define spiWriteReg(d, reg, data) ((void)max7456Send((reg), (data)))
++#define spiReadRegMsk(d, reg)     max7456Send((reg) | MAX7456ADD_READ, 0x00)
++#define spiWrite(d, data)         ((void)0)
++#endif
++
+ static void max7456SetRegisterVM1(void)
+ {
+     uint8_t backgroundGray = BACKGROUND_BRIGHTNESS_28; // this is the device default background gray level
+@@ -380,7 +399,12 @@ max7456InitStatus_e max7456Init(const max7456Config_t *max7456Config, const vcdP
+ 
+     uint8_t osdm = spiReadRegMsk(dev, MAX7456ADD_OSDM);
+ 
++#ifdef USE_NBD7456
++    UNUSED(osdm);
++    if (false) {
++#else
+     if (osdm != 0x1B) {
++#endif
+         IOConfigGPIO(dev->busType_u.spi.csnPin, IOCFG_IPU);
+         return MAX7456_INIT_NOT_FOUND;
+     }
+@@ -437,7 +461,9 @@ max7456InitStatus_e max7456Init(const max7456Config_t *max7456Config, const vcdP
+     delayMicroseconds(200);
+ 
+     // Wait for reset to complete
++#ifndef USE_NBD7456
+     while ((spiReadRegMsk(dev, MAX7456ADD_VM0) & MAX7456_RESET) != 0x00);
++#endif
+ 
+     // Setup values to write to registers
+     videoSignalCfg = pVcdProfile->video_system;
+@@ -480,12 +506,18 @@ void max7456Brightness(uint8_t black, uint8_t white)
+ 
+     if (reg != previousBlackWhiteRegister) {
+         previousBlackWhiteRegister = reg;
++#ifdef USE_NBD7456
++        for (int i = MAX7456ADD_RB0; i <= MAX7456ADD_RB15; i++) {
++            spiWriteReg(dev, i, reg);
++        }
++#else
+         STATIC_DMA_DATA_AUTO uint8_t buf[32];
+         for (int i = MAX7456ADD_RB0, j = 0; i <= MAX7456ADD_RB15; i++) {
+             buf[j++] = i;
+             buf[j++] = reg;
+         }
+         spiReadWriteBuf(dev, buf, NULL, sizeof(buf));
++#endif
+     }
+ }
+ 
+@@ -544,7 +576,11 @@ bool max7456LayerCopy(displayPortLayer_e destLayer, displayPortLayer_e sourceLay
+ 
+ bool max7456DmaInProgress(void)
+ {
++#ifdef USE_NBD7456
++    return false;
++#else
+     return max7456ActiveDma;
++#endif
+ }
+ 
+ bool max7456BuffersSynced(void)
+@@ -615,6 +651,38 @@ bool max7456ReInitIfRequired(bool forceStallCheck)
+     return stalled;
+ }
+ 
++#ifdef USE_NBD7456
++bool max7456DrawScreen(void)
++{
++    static uint16_t pos = 0;
++
++    if (!fontIsLoading) {
++        uint8_t *buffer = getActiveLayerBuffer();
++
++        for (int k = 0; k < NBD_MAX_CHARS2UPDATE; k++) {
++            if (buffer[pos] != shadowBuffer[pos]) {
++                const uint8_t bytes[] = {
++                    MAX7456ADD_DMAH, pos >> 8,
++                    MAX7456ADD_DMAL, pos & 0xff,
++                    MAX7456ADD_DMDI, buffer[pos],
++                };
++                for (unsigned i = 0; i < sizeof(bytes); i++) {
++                    delayMicroseconds(1);
++                    spiReadWrite(dev, bytes[i]);
++                }
++                shadowBuffer[pos] = buffer[pos];
++            }
++
++            if (++pos >= maxScreenSize) {
++                pos = 0;
++                break;
++            }
++        }
++    }
++
++    return (pos != 0);
++}
++#else
+ // Called in ISR context
+ static busStatus_e max7456_callbackReady(uintptr_t arg)
+ {
+@@ -736,6 +804,8 @@ bool max7456DrawScreen(void)
+     return (pos != 0);
+ }
+ 
++#endif // USE_NBD7456
++
+ // should not be used when armed
+ void max7456RefreshAll(void)
+ {
+@@ -774,7 +844,11 @@ bool max7456WriteNvm(uint8_t char_address, const uint8_t *font_data)
+ 
+     // Wait until bit 5 in the status register returns to 0 (12ms)
+ 
+-    while ((spiReadRegMsk(dev, MAX7456ADD_STAT) & STAT_NVR_BUSY) != 0x00);
++    while ((spiReadRegMsk(dev, MAX7456ADD_STAT) & STAT_NVR_BUSY) != 0x00) {
++#ifdef USE_NBD7456
++        delayMicroseconds(2200);
++#endif
++    }
+ 
+     return true;
+ }
+diff --git a/src/main/drivers/vtx_rtc6705.c b/src/main/drivers/vtx_rtc6705.c
+index f64c897..1d224ff 100644
+--- a/src/main/drivers/vtx_rtc6705.c
++++ b/src/main/drivers/vtx_rtc6705.c
+@@ -58,6 +58,11 @@ static IO_t vtxPowerPin     = IO_NONE;
+ 
+ static extDevice_t *dev = NULL;
+ 
++#ifdef RTC6705_DYNAMIC_POWER_CTRL
++// Ported from newbeedrone/nbd-betaflight 4.4: two pins select the external power stage.
++static IO_t exPowerPin[2];
++#endif
++
+ #define DISABLE_RTC6705()   IOHi(dev->busType_u.spi.csnPin)
+ #define ENABLE_RTC6705()    IOLo(dev->busType_u.spi.csnPin)
+ 
+@@ -109,6 +114,16 @@ bool rtc6705IOInit(const vtxIOConfig_t *vtxIOConfig)
+         IOConfigGPIO(vtxPowerPin, IOCFG_OUT_PP);
+     }
+ 
++#ifdef RTC6705_DYNAMIC_POWER_CTRL
++    exPowerPin[0] = IOGetByTag(IO_TAG(RTC6705_EX_POWER_1_PIN));
++    exPowerPin[1] = IOGetByTag(IO_TAG(RTC6705_EX_POWER_2_PIN));
++    for (int i = 0; i < 2; i++) {
++        IOInit(exPowerPin[i], OWNER_VTX_POWER, i + 1);
++        IOLo(exPowerPin[i]);
++        IOConfigGPIO(exPowerPin[i], IOCFG_OUT_PP);
++    }
++#endif
++
+     // RTC6705 when using SOFT SPI driver doesn't use an SPI device, so don't attempt to initialise an spiInstance.
+     spiResource_t *spiInstance = spiInstanceByDevice(SPI_CFG_TO_DEV(vtxIOConfig->spiDevice));
+     if (spiInstance && spiSetBusInstance(&devInstance, vtxIOConfig->spiDevice)) {
+@@ -180,7 +195,16 @@ void rtc6705SetFrequency(uint16_t frequency)
+ 
+ void rtc6705SetRFPower(uint8_t rf_power)
+ {
++#ifdef RTC6705_DYNAMIC_POWER_CTRL
++    // 0 = both pins low, 1 = pin 1 high, 2 = pin 2 high
++    if (rf_power > 2) {
++        rf_power = 2;
++    }
++    IOWrite(exPowerPin[0], rf_power & 0x01);
++    IOWrite(exPowerPin[1], rf_power & 0x02);
++#else
+     rf_power = constrain(rf_power, 1, 2);
++#endif
+ #if defined(USE_VTX_RTC6705_SOFTSPI)
+     if (!dev) {
+         rtc6705SoftSpiSetRFPower(rf_power);
+diff --git a/src/main/osd/osd.c b/src/main/osd/osd.c
+index ec5f69e..b3c8279 100644
+--- a/src/main/osd/osd.c
++++ b/src/main/osd/osd.c
+@@ -1473,10 +1473,12 @@ void osdUpdate(timeUs_t currentTimeUs)
+         break;
+ 
+     case OSD_STATE_UPDATE_HEARTBEAT:
++#ifndef USE_NBD7456
+         if (displayHeartbeat(osdDisplayPort)) {
+             // Extraordinary action was taken, so return without allowing osdStateDurationFractionUs table to be updated
+             return;
+         }
++#endif
+ 
+         osdState = OSD_STATE_PROCESS_STATS1;
+         break;
+diff --git a/src/platform/common/stm32/bus_spi_hw.c b/src/platform/common/stm32/bus_spi_hw.c
+index 0167034..5c9c8c0 100644
+--- a/src/platform/common/stm32/bus_spi_hw.c
++++ b/src/platform/common/stm32/bus_spi_hw.c
+@@ -272,6 +272,12 @@ void spiInitBusDMA(void)
+             continue;
+         }
+ 
++#ifdef USE_NBD7456
++        if (device == (uint32_t)spiDeviceByInstance((const spiResource_t *)MAX7456_SPI_INSTANCE)) {
++            continue;
++        }
++#endif
++
+ #if defined(STM32N6)
+         // SPI DMA is not implemented on the N6: spiInternalInitStream() has an
+         // explicit "GPDMA uses a completely different LL_DMA API; SPI DMA not
